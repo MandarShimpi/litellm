@@ -10,7 +10,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.management_helpers.mcp_auth_profile_grants import GrantError, canonicalize_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grants import GrantError, UnreachableServer, canonicalize_grants
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 
@@ -60,6 +60,7 @@ class PermissionGrantWrite:
     grants: Mapping[str, str]
     reachable: Set[str]
     config_profiles: Mapping[str, Sequence[MCPAuthProfile]]
+    keep_stored: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +133,14 @@ async def _lock_servers(
     return {row.server_id: _stored_profiles(row) for row in rows if row.approval_status in _RUNTIME_STATUSES}
 
 
+async def _kept_grants(
+    tx: "PrismaTransaction", object_permission_id: str, reachable: Set[str]
+) -> Mapping[str, str] | UnreachableServer:
+    kept: Final = (await stored_grants(tx, (object_permission_id,))).get(object_permission_id, {})
+    unreachable: Final = sorted(server for server in kept if server not in reachable)
+    return UnreachableServer(unreachable[0]) if unreachable else kept
+
+
 async def write_grants_in(
     tx: "PrismaTransaction", intent: PermissionGrantWrite, owner: GrantOwner | NewOwner
 ) -> GrantsWritten | GrantError | OwnerMissing:
@@ -144,7 +153,11 @@ async def write_grants_in(
         **await _lock_servers(tx, frozenset(intent.grants), object_permission_id),
         **intent.config_profiles,
     }
-    grants: Final = canonicalize_grants(intent.grants, profiles, reachable=intent.reachable)
+    grants: Final = (
+        await _kept_grants(tx, object_permission_id, intent.reachable)
+        if intent.keep_stored
+        else canonicalize_grants(intent.grants, profiles, reachable=intent.reachable)
+    )
     if not isinstance(grants, Mapping):
         return grants
     permission: Final = {field: value for field, value in intent.permission.items() if field != "mcp_auth_profiles"}
@@ -155,7 +168,8 @@ async def write_grants_in(
             "update": permission,
         },
     )
-    await tx.execute_raw(_WRITE_GRANTS_SQL, json.dumps(dict(grants)) if grants else None, object_permission_id)
+    if not intent.keep_stored:
+        await tx.execute_raw(_WRITE_GRANTS_SQL, json.dumps(dict(grants)) if grants else None, object_permission_id)
     if linked is None and isinstance(owner, GrantOwner):
         table, column = _OWNER_TABLES[owner.kind]
         await tx.execute_raw(
