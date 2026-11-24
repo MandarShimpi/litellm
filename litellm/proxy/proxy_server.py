@@ -2767,6 +2767,14 @@ async def _query_raw_rows(
     return await query_raw_rows(prisma_client.db, sql_query, *args)
 
 
+@dataclass(frozen=True, slots=True)
+class _RawReader:
+    prisma_client: PrismaClient
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        return await query_raw_rows(self.prisma_client.db, query, *args)
+
+
 class _KeysAndGetItem(Protocol):
     def keys(self) -> Iterable[object]: ...
 
@@ -9725,6 +9733,8 @@ class ProxyConfig:
             await global_mcp_server_manager.reload_servers_from_database(skip_unchanged=skip_unchanged)
         except Exception as e:
             verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:_init_mcp_servers_in_db - %s", e)
+        if prisma_client is not None:
+            await global_mcp_server_manager.mark_granted_config_servers(_RawReader(prisma_client))
 
     async def init_mcp_servers_from_db(self) -> None:
         if self._should_load_db_object(object_type="mcp"):
@@ -9754,6 +9764,8 @@ class ProxyConfig:
             verbose_proxy_logger.exception(
                 "litellm.proxy.proxy_server.py::ProxyConfig:reload_mcp_servers_from_db - %s", e
             )
+        if prisma_client is not None:
+            await global_mcp_server_manager.mark_granted_config_servers(_RawReader(prisma_client))
 
     async def _init_agents_in_db(self, prisma_client: PrismaClient):
         from litellm.proxy.agent_endpoints.agent_registry import (
@@ -11773,6 +11785,10 @@ class ProxyStartupEvent:
             redis_cache=redis_usage_cache,
             user_api_key_cache=user_api_key_cache,
         )
+
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        await global_mcp_server_manager.mark_granted_config_servers(_RawReader(prisma_client))
 
         if store_model_in_db is True:
             # MEMORY LEAK FIX: Increase interval from 10s to 30s minimum

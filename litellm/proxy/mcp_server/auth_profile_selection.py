@@ -135,7 +135,7 @@ def _has_credential(server_id: str, profile: MCPAuthProfile) -> bool:
 
 
 def _has_profiles(server: MCPServer) -> bool:
-    return bool(server.additional_auth) or server.auth_profiles_unreadable
+    return server.additional_auth is not None or server.auth_profiles_unreadable
 
 
 def _takes_profiles(server: MCPServer) -> bool:

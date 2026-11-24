@@ -470,14 +470,30 @@ async def test_servers_without_profiles_never_cause_a_grant_read() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("no_profiles", (None, ()), ids=("none", "empty"))
-async def test_a_server_without_profiles_is_returned_unchanged_whatever_grants_the_caller_holds(
-    no_profiles: tuple[()] | None,
-) -> None:
-    server: Final = _server(profiles=(), overrides={"additional_auth": no_profiles})
+async def test_a_server_without_profiles_is_returned_unchanged_whatever_grants_the_caller_holds() -> None:
+    server: Final = _server(profiles=())
     source: Final = _Source((_grants({"tickets": "Build"}),))
     assert await resolve_effective_server(server, UserAPIKeyAuth(user_id="first"), source) is server
     assert source.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("carriers", "refusal"),
+    (
+        ((_grants({"tickets": "ci-bot"}),), MissingProfile("tickets", "ci-bot")),
+        ((_grants({"other": "ci-bot"}),), None),
+        ((_grants({"tickets": "default"}),), None),
+        ((), None),
+    ),
+    ids=("grant-names-the-server", "grant-names-another-server", "default-grant", "no-grant"),
+)
+async def test_an_empty_profile_set_refuses_only_a_caller_whose_grant_names_a_profile(
+    carriers: tuple[ProfileGrants, ...], refusal: MissingProfile | None
+) -> None:
+    server: Final = _server(profiles=(), overrides={"additional_auth": ()})
+    resolved: Final = await resolve_effective_server(server, None, _Source(carriers))
+    assert (resolved == refusal) if refusal is not None else (resolved is server)
 
 
 @pytest.mark.asyncio

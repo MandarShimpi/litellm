@@ -28,6 +28,7 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     OwnerMissing,
     PermissionGrantWrite,
     grant_holders,
+    granted_servers,
     write_grants_in,
     write_permission_with_grants,
 )
@@ -428,6 +429,26 @@ async def test_grant_holders_name_each_carrier_of_a_server_or_profile(
     async with prisma.tx() as tx:
         found: Final = await grant_holders(tx, server_id, profile_ids)
     assert found == tuple(GrantHolder(kind, name) for kind, name in holders)
+
+
+@pytest.mark.asyncio
+async def test_granted_servers_names_only_servers_a_key_team_or_agent_grants(
+    prisma: "Prisma", database_url: str
+) -> None:
+    _seed_holders(database_url)
+    with psycopg.connect(database_url, autocommit=True) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_auth_profiles) '
+            "VALUES ('orphan-grants', %s::jsonb), ('listed-grants', %s::jsonb)",
+            (json.dumps({"orphaned": "Reader"}), json.dumps(["unheld"])),
+        )
+        db.execute(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, object_permission_id) VALUES (%s, %s)',
+            ("h3", "listed-grants"),
+        )
+    async with prisma.tx() as tx:
+        found: Final = await granted_servers(tx, {"tickets", "other", "unheld", "orphaned"})
+    assert found == {"tickets", "other"}
 
 
 _ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)

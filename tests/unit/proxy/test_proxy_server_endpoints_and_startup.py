@@ -12,7 +12,7 @@ import sys
 import time
 import types
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -1025,6 +1025,143 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         assert mock_proxy_config.add_deployment.call_count == 1
     finally:
         scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_startup_refuses_a_grant_left_on_a_config_server_whose_yaml_dropped_its_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    from litellm.proxy.mcp_server.auth_profile_selection import MissingProfile, resolve_effective_server
+    from litellm.proxy.mcp_server.catalog import CatalogSnapshots
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    monkeypatch.setattr(global_mcp_server_manager, "catalog", CatalogSnapshots(global_mcp_server_manager))
+    monkeypatch.setattr(global_mcp_server_manager, "_config_grants_read", False)
+    monkeypatch.setattr(
+        global_mcp_server_manager,
+        "config_mcp_servers",
+        {
+            "tickets-prod": MCPServer(
+                server_id="tickets-prod", name="tickets", url="https://tickets.example.com/mcp", transport="http"
+            )
+        },
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.query_raw = AsyncMock(return_value=[{"server_id": "tickets-prod"}])
+    proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging.slack_alerting_instance = MagicMock()
+    proxy_logging.db_spend_update_writer = MagicMock()
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+        patch("litellm.proxy.proxy_server.store_model_in_db", False),
+    ):
+        await ProxyStartupEvent.initialize_scheduled_background_jobs(
+            general_settings={},
+            prisma_client=prisma_client,
+            proxy_budget_rescheduler_min_time=1,
+            proxy_budget_rescheduler_max_time=2,
+            proxy_batch_write_at=5,
+            proxy_logging_obj=proxy_logging,
+        )
+
+    async def grant(_caller: object) -> tuple[Mapping[str, str], ...]:
+        return ({"tickets-prod": "ci-bot"},)
+
+    server: Final = global_mcp_server_manager.config_mcp_servers["tickets-prod"]
+    assert await resolve_effective_server(server, None, grant) == MissingProfile("tickets-prod", "ci-bot")
+
+
+_MCP_REFRESHES: Final = pytest.mark.parametrize(
+    "refresh",
+    [
+        lambda config: config.reload_mcp_servers_from_db(),
+        lambda config: config._init_mcp_servers_in_db(skip_unchanged=True),
+    ],
+    ids=["reload_mcp_servers_job", "add_deployment_job"],
+)
+
+
+def _config_grants_manager(monkeypatch: pytest.MonkeyPatch, prisma_client: MagicMock | None, *, servers: bool) -> None:
+    from litellm.proxy.mcp_server.catalog import CatalogSnapshots
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    monkeypatch.setattr(global_mcp_server_manager, "catalog", CatalogSnapshots(global_mcp_server_manager))
+    monkeypatch.setattr(global_mcp_server_manager, "reload_servers_from_database", AsyncMock())
+    monkeypatch.setattr(global_mcp_server_manager, "_config_grants_read", False)
+    monkeypatch.setattr(
+        global_mcp_server_manager,
+        "config_mcp_servers",
+        {
+            "tickets-prod": MCPServer(
+                server_id="tickets-prod", name="tickets", url="https://tickets.example.com/mcp", transport="http"
+            )
+        }
+        if servers
+        else {},
+    )
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+
+
+@pytest.mark.asyncio
+@_MCP_REFRESHES
+@pytest.mark.parametrize("granted", [True, False], ids=["grant-found-on-retry", "no-grant-found-on-retry"])
+async def test_an_mcp_refresh_retries_a_failed_startup_grant_read_until_one_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    refresh: Callable[[proxy_server_module.ProxyConfig], Awaitable[None]],
+    granted: bool,
+) -> None:
+    from litellm.proxy.mcp_server.auth_profile_selection import MissingProfile, resolve_effective_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.query_raw = AsyncMock(
+        side_effect=[RuntimeError("database down"), [{"server_id": "tickets-prod"}] if granted else []]
+    )
+    _config_grants_manager(monkeypatch, prisma_client, servers=True)
+    config: Final = proxy_server_module.ProxyConfig()
+
+    async def grant(_caller: object) -> tuple[Mapping[str, str], ...]:
+        return ({"tickets-prod": "ci-bot"},)
+
+    await global_mcp_server_manager.mark_granted_config_servers(proxy_server_module._RawReader(prisma_client))
+    startup: Final = global_mcp_server_manager.config_mcp_servers["tickets-prod"]
+    await refresh(config)
+    await refresh(config)
+    refreshed: Final = global_mcp_server_manager.config_mcp_servers["tickets-prod"]
+
+    assert await resolve_effective_server(startup, None, grant) is startup
+    expected: Final = MissingProfile("tickets-prod", "ci-bot") if granted else refreshed
+    assert await resolve_effective_server(refreshed, None, grant) == expected
+    assert prisma_client.db.query_raw.await_count == 2
+
+
+@pytest.mark.asyncio
+@_MCP_REFRESHES
+@pytest.mark.parametrize(("database", "servers"), [(False, True), (True, False)], ids=["no-db", "no-config-servers"])
+async def test_an_mcp_refresh_reads_no_grants_without_a_db_or_a_config_server(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    refresh: Callable[[proxy_server_module.ProxyConfig], Awaitable[None]],
+    database: bool,
+    servers: bool,
+) -> None:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.query_raw = AsyncMock(return_value=[])
+    _config_grants_manager(monkeypatch, prisma_client if database else None, servers=servers)
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        await refresh(proxy_server_module.ProxyConfig())
+
+    prisma_client.db.query_raw.assert_not_awaited()
+    assert "auth profile grants" not in caplog.text
 
 
 @pytest.mark.asyncio

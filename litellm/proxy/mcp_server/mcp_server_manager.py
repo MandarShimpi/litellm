@@ -241,6 +241,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
     get_request_root_path,
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories.mcp_auth_profile_grant_repository import RawQueries, granted_servers
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -2354,6 +2355,7 @@ class MCPServerManager:
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
         self._catalog_alert_signatures: Mapping[tuple[str, AlertType], str] = MappingProxyType({})
+        self._config_grants_read = False
         self._oauth_discovery_on_startup = _mcp_oauth_discovery_on_startup_enabled()
         self._oauth_discovery_generation_counter = 0
         self._oauth_discovery_slots: tuple[_OAuthDiscoverySlot, ...] = ()
@@ -3165,6 +3167,27 @@ class MCPServerManager:
         self.prime_oauth_metadata_discovery_for_servers(tuple(self.config_mcp_servers.values()))
 
         self.initialize_tool_name_to_mcp_server_name_mapping()
+        self.catalog.republish_config_servers()
+
+    async def mark_granted_config_servers(self, database: RawQueries) -> None:
+        """An empty profile set makes a grant left on a config server refuse instead of using the default."""
+        if self._config_grants_read:
+            return
+        candidates: Final = frozenset(
+            server_id for server_id, server in self.config_mcp_servers.items() if server.additional_auth is None
+        )
+        try:
+            granted: Final = await granted_servers(database, candidates) if candidates else frozenset[str]()
+        except Exception as error:  # noqa: BLE001  # a failed read retries on the next MCP refresh
+            verbose_logger.debug("Failed to read MCP auth profile grants on config servers: %s", error)
+            return
+        self._config_grants_read = True
+        if not granted:
+            return
+        self.config_mcp_servers = {
+            server_id: server.model_copy(update={"additional_auth": ()}) if server_id in granted else server
+            for server_id, server in self.config_mcp_servers.items()
+        }
         self.catalog.republish_config_servers()
 
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:

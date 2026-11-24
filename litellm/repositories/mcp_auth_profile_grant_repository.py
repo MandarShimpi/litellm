@@ -83,6 +83,10 @@ class OwnerMissing:
 GrantWriteResult: TypeAlias = GrantsWritten | GrantError | LockBusy | OwnerMissing
 
 
+class RawQueries(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
 class Transactions(Protocol):
     def tx(self, *, timeout: timedelta) -> "PrismaTransactionManager": ...
 
@@ -164,7 +168,7 @@ async def write_grants_in(
     return GrantsWritten(object_permission_id, MappingProxyType(dict(grants)))
 
 
-async def bounded_lock_wait(tx: "PrismaTransaction", lock_wait: timedelta) -> None:
+async def bounded_lock_wait(tx: RawQueries, lock_wait: timedelta) -> None:
     await tx.query_raw("SELECT set_config('lock_timeout', $1, true)", f"{int(lock_wait.total_seconds() * 1000)}ms")
 
 
@@ -233,15 +237,39 @@ class StillGranted:
 _HOLDERS: Final = TypeAdapter(tuple[GrantHolder, ...])
 
 
-async def grant_holders(
-    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
-) -> tuple[GrantHolder, ...]:
+async def grant_holders(tx: RawQueries, server_id: str, profile_ids: Set[str] | None = None) -> tuple[GrantHolder, ...]:
     lowered: Final = None if profile_ids is None else sorted(frozenset(p.lower() for p in profile_ids))
     return _HOLDERS.validate_python(await tx.query_raw(_HOLDERS_SQL, server_id, lowered))
 
 
+_GRANTED_SERVERS_SQL: Final = """
+SELECT DISTINCT server_id
+FROM "LiteLLM_ObjectPermissionTable" p CROSS JOIN unnest($1::text[]) AS server_id
+WHERE jsonb_typeof(p.mcp_auth_profiles) = 'object' AND jsonb_exists_any(p.mcp_auth_profiles, $1::text[])
+  AND jsonb_exists(p.mcp_auth_profiles, server_id)
+  AND (
+    EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" k WHERE k.object_permission_id = p.object_permission_id)
+    OR EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.object_permission_id = p.object_permission_id)
+    OR EXISTS (SELECT 1 FROM "LiteLLM_AgentsTable" a WHERE a.object_permission_id = p.object_permission_id)
+  )
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _GrantedServer:
+    server_id: str
+
+
+_GRANTED_SERVERS: Final = TypeAdapter(tuple[_GrantedServer, ...])
+
+
+async def granted_servers(tx: RawQueries, server_ids: Set[str]) -> frozenset[str]:
+    rows: Final = _GRANTED_SERVERS.validate_python(await tx.query_raw(_GRANTED_SERVERS_SQL, sorted(server_ids)))
+    return frozenset(row.server_id for row in rows)
+
+
 async def lock_server_unless_granted(
-    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
+    tx: RawQueries, server_id: str, profile_ids: Set[str] | None = None
 ) -> StillGranted | None:
     if not await tx.query_raw(_LOCK_SERVER_SQL, server_id):
         return None
