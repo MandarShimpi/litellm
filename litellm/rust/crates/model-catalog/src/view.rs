@@ -10,12 +10,13 @@ use litellm_cost::candidates::{self, CandidateTable, NameForms, Registration, Ro
 use litellm_cost::price::Adjustments;
 use litellm_cost::row::RowFacts;
 use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
+use litellm_python_compat::truthy::json_truthy;
 use serde_json::Value;
 
 use crate::fallback::CapabilityRules;
 use crate::lower::{BilledPrices, billed_prices};
 use crate::pricing::row_facts;
-use crate::resolve::{Candidates, ModelInfoLookup, lookup};
+use crate::resolve::{Candidates, CatalogReads, ModelInfoOf};
 use crate::wire::{EntryWire, Fields};
 
 /// The fields that price a call without being a `*cost_per*token*` field, from Python's `_NON_TOKEN_RATE_FIELDS`
@@ -40,6 +41,36 @@ pub trait CatalogView {
     /// The row under `key` lowered for billing as `provider`. A host that keeps lowerings overrides it
     fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
         Some(Arc::new(LoweredRow::lower(self.fields(key)?, provider)))
+    }
+}
+
+/// A value in a host's row
+pub trait FieldValue: Clone {
+    /// Python's `isinstance(value, str)`
+    fn text(&self) -> Option<String>;
+}
+
+/// A host's value read the way Python reads it where `ModelInfoBase` branches on it
+pub trait HostValue: FieldValue {
+    /// Python's `bool(value)`
+    fn truthy(&self) -> bool;
+    /// The value when it is a `bool`
+    fn as_bool(&self) -> Option<bool>;
+}
+
+impl FieldValue for Value {
+    fn text(&self) -> Option<String> {
+        self.as_str().map(str::to_owned)
+    }
+}
+
+impl HostValue for Value {
+    fn truthy(&self) -> bool {
+        json_truthy(self)
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        self.as_bool()
     }
 }
 
@@ -131,12 +162,14 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
     }
 
     fn lookup(&self, model: &str, provider: &str) -> candidates::ModelInfoLookup {
-        match lookup(self.table, &self.context.rules, model, provider) {
-            ModelInfoLookup::Row(key) => candidates::ModelInfoLookup::Row(key),
-            ModelInfoLookup::Rule(rule) => candidates::ModelInfoLookup::Rule {
-                prices_anything: prices_anything(&rule),
+        match CatalogReads::new(self.table, &self.context.rules)
+            .model_info_of(model, Some(provider))
+        {
+            ModelInfoOf::Row(found) => candidates::ModelInfoLookup::Row(found.key),
+            ModelInfoOf::Rule(rule) => candidates::ModelInfoLookup::Rule {
+                prices_anything: prices_anything(&rule.row),
             },
-            ModelInfoLookup::Missing => candidates::ModelInfoLookup::Missing,
+            ModelInfoOf::Unmapped => candidates::ModelInfoLookup::Missing,
         }
     }
 
@@ -200,21 +233,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::store::Store;
-    use crate::test_support::{TestRow, TestRows, context, names};
-
-    fn table(rows: &[(&str, Value)]) -> Store<TestRows> {
-        Store::new(TestRows(
-            rows.iter()
-                .map(|(key, fields)| {
-                    let Value::Object(fields) = fields.clone() else {
-                        panic!("a row is an object")
-                    };
-                    ((*key).to_owned(), TestRow::new(fields, BTreeSet::new()))
-                })
-                .collect(),
-        ))
-    }
+    use crate::test_support::{context, json_table as table, names};
 
     #[rstest]
     fn a_row_is_lowered_with_its_geo_uplift() {
@@ -269,5 +288,23 @@ mod tests {
             panic!("a row is an object")
         };
         assert_eq!(prices_anything(&row), expected);
+    }
+
+    /// Pricing reads the catalog lookup: a row by its key, and a name only a capability rule knows as a rule
+    #[rstest]
+    #[case::a_row("claude-test-9", candidates::ModelInfoLookup::Row("claude-test-9".to_owned()))]
+    #[case::a_rule("anthropic.claude-unlisted-9", candidates::ModelInfoLookup::Rule { prices_anything: false })]
+    #[case::nothing("unlisted-9", candidates::ModelInfoLookup::Missing)]
+    fn pricing_reads_the_catalog_lookup(
+        #[case] model: &str,
+        #[case] expected: candidates::ModelInfoLookup,
+    ) {
+        let table = table(&[("claude-test-9", json!({"litellm_provider": "bedrock"}))]);
+        let context = context(names(&["bedrock"]));
+
+        assert_eq!(
+            CostLookup::new(&table, &context).lookup(model, "bedrock"),
+            expected
+        );
     }
 }
