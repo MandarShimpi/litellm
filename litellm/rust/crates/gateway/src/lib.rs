@@ -183,7 +183,7 @@ pub(crate) async fn inference_over(
             .chain(
                 metrics
                     .filter(|_| callbacks::registration::PROMETHEUS.named(config) > 0)
-                    .map(|metrics| (prometheus::NAME, metrics.registered(router.clone()))),
+                    .map(|metrics| (prometheus::NAME, metrics.registered(router.clone(), config))),
             )
             .collect(),
     );
