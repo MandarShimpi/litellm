@@ -212,6 +212,13 @@ impl RouterCache for RecordingCache {
         self.inner.limit_usage(counter, limit).await
     }
 
+    async fn shared_limit_usage(
+        &self,
+        counter: &LimitCounter,
+    ) -> Result<Option<f64>, litellm_cache::Error> {
+        self.inner.shared_limit_usage(counter).await
+    }
+
     async fn add_limit_usage(
         &self,
         counter: &LimitCounter,
@@ -5689,7 +5696,7 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
 }
 
 /// An attempt that failed on an answer the provider billed counts those tokens against the token
-/// windows, as `ModelRateLimitingCheck` counts `billed_deployment_tokens` on failure, so the next
+/// windows, so the next
 /// request is refused for them.
 #[tokio::test]
 async fn a_billed_failure_counts_its_tokens_against_the_token_windows() {
