@@ -292,6 +292,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     release_io_token_reservation,
     release_router_reservation,
     response_io_usage,
+    stash_router_reservation,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     find_deployment_metadata,
@@ -1691,6 +1692,7 @@ class RustCore(
             config.arguments,
             self._prefetch_strategy_and_selector,
             self._set_model_rate_limits,
+            self,
         )
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
@@ -2041,6 +2043,14 @@ class RustCore(
             return
         self._resolved = dataclasses.replace(self._resolved, routing_plugins=tuple(live))  # pyright: ignore[reportArgumentType]  # the plugins as listed
         self._rebuild()
+
+    async def settle_io(self, reservation: Mapping[str, object], used: tuple[int, int] | None) -> None:
+        """Router-core settles a deferred stream's io token reservation (``RouterIoSettlement``)."""
+        _ = await self._drive_cache_steps(self._handle.settle_io(reservation, used))
+
+    def settle_io_sync(self, reservation: Mapping[str, object], used: tuple[int, int] | None) -> None:
+        """``settle_io`` from a sync logging callback."""
+        _ = self._drive_sync_steps(self._handle.settle_io(reservation, used))
 
     def _set_model_rate_limits(self, enforced: bool) -> None:
         """``enforce_model_rate_limits`` turned on or off: a new Rust core that runs it, or not."""
@@ -5914,6 +5924,8 @@ class _Driver:
             return {**failure, "unsent": not sent}
         await self._report_served(admission)
         served: Final = self._succeeded(call, response, call.host_op, stream)
+        if served.get("deferred"):
+            stash_router_reservation(call.kwargs, self._plan.metadata_field, step.get("io_reservation"))
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)

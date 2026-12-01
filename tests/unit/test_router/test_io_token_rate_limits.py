@@ -3,6 +3,7 @@ Tests for separate ITPM/OTPM deployment rate limits (enforce_model_rate_limits).
 """
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,7 @@ from starlette.websockets import WebSocket
 
 import litellm
 from litellm import Router
-from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY
+from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY, ROUTER_IO_RESERVATION_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.routing_common_utils import ROUTER_OUTCOME_LEAD
@@ -1883,3 +1884,100 @@ async def test_a_request_whose_output_cap_cannot_be_read_is_served_reserving_not
         router.discard()
 
     assert (served.choices[0].message.content, _windows_count(handle, "held", "openai/gpt-4.1-mini")) == ("hi", (0, 0))  # pyright: ignore[reportAttributeAccessIssue]  # a ModelResponse
+
+
+async def _settled(handle: FakeUsageHandle, model: str, expected: tuple[int, int]) -> tuple[int, int]:
+    """The io windows once the stream's logging settled them, or as they stand when it never did."""
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+    for _ in range(200):
+        if _windows_count(handle, "held", model) == expected:
+            break
+        await asyncio.sleep(0.01)
+    return _windows_count(handle, "held", model)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_response_settles_its_reservation_on_the_tokens_it_used() -> None:
+    handle: Final = FakeUsageHandle()
+    router: Final = _io_router(_held_deployment("openai/gpt-4.1-mini"), handle)
+    try:
+        stream: Final = await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion kwargs are untyped
+            model="held",
+            messages=[{"role": "user", "content": "hello"}],
+            mock_response="a streamed answer",
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        chunks: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # a CustomStreamWrapper
+        usage: Final = chunks[-1].usage  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the final chunk carries the usage
+        used: Final = (usage.prompt_tokens, usage.completion_tokens)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # see above
+        settled: Final = await _settled(handle, "openai/gpt-4.1-mini", used)  # pyright: ignore[reportUnknownArgumentType]  # see above
+    finally:
+        router.discard()
+
+    assert settled == used
+
+
+class _CutAfterOneChunk(httpx.AsyncByteStream):
+    """An OpenAI chat stream that sends one chunk, then loses the connection."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunk: Final = {
+            "id": "chatcmpl-cut",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "a"}, "finish_reason": None}],
+        }
+        yield f"data: {json.dumps(chunk)}\n\n".encode()
+        raise httpx.ReadError("connection lost")
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_fails_after_it_opened_hands_its_reservation_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    handle: Final = FakeUsageHandle()
+    router: Final = _io_router(_held_deployment("openai/gpt-4.1-mini", api_base="https://cut.invalid/v1"), handle)
+    try:
+        with respx.mock(assert_all_called=False) as provider:
+            _ = provider.post("https://cut.invalid/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200, stream=_CutAfterOneChunk(), headers={"content-type": "text/event-stream"}
+                )
+            )
+            stream: Final = await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion kwargs are untyped
+                model="held", messages=[{"role": "user", "content": "hello"}], max_tokens=50, stream=True
+            )
+            with pytest.raises(Exception):  # noqa: B017, PT011  # whatever the cut stream raises
+                async for _ in stream:  # pyright: ignore[reportGeneralTypeIssues]  # a CustomStreamWrapper
+                    pass
+        settled: Final = await _settled(handle, "openai/gpt-4.1-mini", (0, 0))
+    finally:
+        router.discard()
+
+    assert settled == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_a_client_forges_on_its_metadata_settles_nothing() -> None:
+    victim: Final = UsageCounter("global_router", "victim", "openai/gpt-4.1-mini", _this_minute_and_next()[0], "itpm")
+    handle: Final = FakeUsageHandle(local={victim: 500})
+    router: Final = _io_router(_held_deployment("openai/gpt-4.1-mini"), handle)
+    forged: Final = {
+        "id": "forged",
+        "reservation": {"input": {"counter": {**asdict(victim), "deployment_id": "victim"}, "tokens": 500}},
+    }
+    try:
+        await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion kwargs are untyped
+            model="held",
+            messages=[{"role": "user", "content": "hello"}],
+            mock_response="hi",
+            metadata={ROUTER_IO_RESERVATION_KEY: forged},
+        )
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        for _ in range(20):
+            await asyncio.sleep(0)
+    finally:
+        router.discard()
+
+    assert handle.local[victim] == 500

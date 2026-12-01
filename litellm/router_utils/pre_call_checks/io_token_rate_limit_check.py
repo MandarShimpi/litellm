@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     ITPM_RESERVED_KEY,
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
+    ROUTER_IO_RESERVATION_KEY,
 )
 from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
@@ -853,14 +854,72 @@ def release_router_reservation(usage: RouterUsage, reservation: object) -> async
     return release_in_background(_async_increment_all(usage, refunds)) if refunds else None
 
 
+class RouterIoSettlement(Protocol):
+    """Router-core's settlement of a reservation a deferred stream's attempt left with the host."""
+
+    async def settle_io(self, reservation: Mapping[str, object], used: tuple[int, int] | None) -> None: ...
+
+    def settle_io_sync(self, reservation: Mapping[str, object], used: tuple[int, int] | None) -> None: ...
+
+
+class _RouterStash(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    id: str
+    reservation: Mapping[str, object]
+
+
+def stash_router_reservation(kwargs: Mapping[str, object], channel: str, reservation: object) -> None:
+    """Leave router-core's reservation of a stream's attempt on the request's metadata, where the
+    stream's success or failure log settles it once its usage is known."""
+    metadata: Final = _as_mutable_mapping(kwargs.get(channel))
+    if reservation is None or metadata is None:
+        return
+    metadata[ROUTER_IO_RESERVATION_KEY] = {"id": uuid.uuid4().hex, "reservation": reservation}
+
+
+def claim_router_reservation(kwargs: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    """Take the reservation a stream's attempt left, so nothing else settles it: every copy of the
+    stash goes, and a copy that outlived the dict it was claimed from settles nothing."""
+    stashes: Final = tuple(
+        channel[ROUTER_IO_RESERVATION_KEY]
+        for channel in map(_as_mutable_mapping, _reservation_channels(kwargs))
+        if channel is not None and ROUTER_IO_RESERVATION_KEY in channel
+    )
+    for channel in map(_as_mutable_mapping, _reservation_channels(kwargs)):
+        if channel is not None:
+            _ = channel.pop(ROUTER_IO_RESERVATION_KEY, None)
+    if not stashes:
+        return None
+    stash: Final = _RouterStash.model_validate(stashes[0])
+    return stash.reservation if _SETTLED_RESERVATIONS.claim(stash.id) else None
+
+
+def _used_on_success(kwargs: Mapping[str, object], response_obj: object) -> tuple[int, int] | None:
+    billable_input, completion_tokens, resolved = _resolve_reconcile_usage_tokens(kwargs, response_obj)
+    return (billable_input, completion_tokens) if resolved else None
+
+
+def _used_on_failure(kwargs: Mapping[str, object]) -> tuple[int, int]:
+    """A failure hands its reservation back, unless the provider billed the answer it failed on."""
+    if billed_deployment_tokens(kwargs) is None:
+        return (0, 0)
+    return _used_on_success(kwargs, None) or (0, 0)
+
+
 class IOTokenRateLimitCheck(CustomLogger):
     """Admits the Responses websocket turns of a deployment's itpm/otpm and settles them.
     `enforce_model_rate_limits` registers it, and router-core enforces every other attempt's
     io tokens and the tpm/rpm/tpd/rpd half of that check."""
 
-    def __init__(self, usage: RouterUsage, clock: Callable[[], datetime] = get_utc_datetime) -> None:
+    def __init__(
+        self,
+        usage: RouterUsage,
+        clock: Callable[[], datetime] = get_utc_datetime,
+        settlement: RouterIoSettlement | None = None,
+    ) -> None:
         self.usage = usage
         self.clock = clock
+        self.settlement = settlement
 
     def filters_deployments_for(self, request_kwargs: Mapping[str, object]) -> bool:
         return (
@@ -910,6 +969,9 @@ class IOTokenRateLimitCheck(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         try:
+            reservation: Final = claim_router_reservation(kwargs)
+            if reservation is not None and self.settlement is not None:
+                await self.settlement.settle_io(reservation, _used_on_success(kwargs, response_obj))
             await async_io_token_reconcile_success(self.usage, kwargs, response_obj)
         except Exception as e:  # noqa: BLE001  # never fail the logging pipeline over a reconcile
             verbose_router_logger.debug("Error in IOTokenRateLimitCheck.async_log_success_event: %s", e)
@@ -919,6 +981,9 @@ class IOTokenRateLimitCheck(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         try:
+            reservation: Final = claim_router_reservation(kwargs)
+            if reservation is not None and self.settlement is not None:
+                self.settlement.settle_io_sync(reservation, _used_on_success(kwargs, response_obj))
             io_token_reconcile_success(self.usage, kwargs, response_obj)
         except Exception as e:  # noqa: BLE001  # never fail the logging pipeline over a reconcile
             verbose_router_logger.debug("Error in IOTokenRateLimitCheck.log_success_event: %s", e)
@@ -930,6 +995,9 @@ class IOTokenRateLimitCheck(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         with contextlib.suppress(Exception):
+            reservation: Final = claim_router_reservation(kwargs)
+            if reservation is not None and self.settlement is not None:
+                await self.settlement.settle_io(reservation, _used_on_failure(kwargs))
             if billed_deployment_tokens(kwargs) is None:
                 await async_io_token_refund_failure(self.usage, kwargs)
                 return
@@ -939,6 +1007,9 @@ class IOTokenRateLimitCheck(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         with contextlib.suppress(Exception):
+            reservation: Final = claim_router_reservation(kwargs)
+            if reservation is not None and self.settlement is not None:
+                self.settlement.settle_io_sync(reservation, _used_on_failure(kwargs))
             if billed_deployment_tokens(kwargs) is None:
                 io_token_refund_failure(self.usage, kwargs)
                 return

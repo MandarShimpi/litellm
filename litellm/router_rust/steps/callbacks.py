@@ -59,7 +59,7 @@ from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
     warn_on_unknown_model_group_affinity_flags,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck, RouterIoSettlement
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
     PromptCachingDeploymentCheck,
     new_responses_pins_in_flight,
@@ -144,9 +144,11 @@ class OptionalChecks:
         arguments: Mapping[str, object],
         strategy_of: Callable[[str, Mapping[str, object]], tuple[str | None, object]],
         enforce_model_rate_limits: Callable[[bool], None],
+        io_settlement: "RouterIoSettlement",
     ) -> None:
         self._owner: Final = owner
         self._enforce_model_rate_limits: Final = enforce_model_rate_limits
+        self._io_settlement: Final = io_settlement
         self._strategy_of: Final = strategy_of
         self._host: Final = host
         self._cache: Final = cache
@@ -357,7 +359,7 @@ class OptionalChecks:
             if name in _AFFINITY_CHECKS:
                 continue
             if name == "enforce_model_rate_limits":
-                self._own_once(IOTokenRateLimitCheck(usage=self._usage))
+                self._own_once(IOTokenRateLimitCheck(usage=self._usage, settlement=self._io_settlement))
                 self._enforce_model_rate_limits(True)
                 continue
             callback: CustomLogger | None = None
