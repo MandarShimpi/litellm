@@ -51,7 +51,7 @@ pub enum FamiliesError {
 }
 
 /// `labels` with the `stream` label `get_labels` adds to `metric` when `emit_stream_label` is on.
-fn stream_labelled(metric: &str, labels: Vec<String>, emit_stream_label: bool) -> Vec<String> {
+fn with_stream_label(metric: &str, labels: Vec<String>, emit_stream_label: bool) -> Vec<String> {
     if !emit_stream_label || metric != STREAM_LABELLED || labels.iter().any(|label| label == STREAM)
     {
         return labels;
@@ -79,7 +79,7 @@ pub fn default_store(
             .kind
             .parse()
             .map_err(|_| FamiliesError::Kind(family.kind.clone()))?;
-        let labelnames = stream_labelled(&family.declared, family.labelnames, emit_stream_label);
+        let labelnames = with_stream_label(&family.declared, family.labelnames, emit_stream_label);
         store.register(FamilySpec {
             declared: family.declared,
             documentation: family.documentation,
@@ -93,7 +93,10 @@ pub fn default_store(
         })?;
     }
     for (metric, labels) in table.metric_labels {
-        store.declare_labels(&metric, stream_labelled(&metric, labels, emit_stream_label));
+        store.declare_labels(
+            &metric,
+            with_stream_label(&metric, labels, emit_stream_label),
+        );
     }
     Ok(store)
 }

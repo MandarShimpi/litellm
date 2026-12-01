@@ -72,7 +72,7 @@ fn messages_request() -> Request<Body> {
 }
 
 /// A provider that answers every call.
-async fn answering() -> MockServer {
+async fn upstream_server() -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -534,7 +534,7 @@ async fn a_call_served_by_a_fallback_is_counted_for_the_group_it_asked_for() {
         })))
         .mount(&failing)
         .await;
-    let backup = answering().await;
+    let backup = upstream_server().await;
     let config = Config::from_yaml(&format!(
         "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\n  - model_name: backup\n    litellm_params:\n      model: anthropic/claude-unlisted-8\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: backup-1\nrouter_settings:\n  num_retries: 0\n  fallbacks: [{{claude: [backup]}}]\nlitellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: {MASTER_KEY}\n",
         failing.uri(),
@@ -625,7 +625,7 @@ async fn a_scrape_the_config_opens_is_checked_against_no_allowlist(#[case] gener
 async fn standalone_a_call_forwarded_for_a_client_is_answered_alike_with_the_logger(
     #[case] callbacks: &str,
 ) {
-    let upstream = answering().await;
+    let upstream = upstream_server().await;
     let config = configured(&upstream, callbacks, "");
     let mut request = from_peer(messages_request(), "10.0.0.1");
     request
@@ -692,7 +692,7 @@ fn gauge(text: &str, name: &str, labels: &[&str]) -> Option<f64> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limited_keys_call_sets_the_rate_limit_gauges_to_the_limiters_counts() {
-    let upstream = answering().await;
+    let upstream = upstream_server().await;
     let config = configured(
         &upstream,
         "[prometheus]",
@@ -791,8 +791,8 @@ const STREAMED: &str = concat!(
 );
 
 /// A provider that answers a streamed call with its events and any other with one message.
-async fn answering_streams() -> MockServer {
-    let upstream = answering().await;
+async fn stream_upstream_server() -> MockServer {
+    let upstream = upstream_server().await;
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"stream": true})))
         .respond_with(ResponseTemplate::new(200).set_body_raw(STREAMED, "text/event-stream"))
@@ -803,7 +803,7 @@ async fn answering_streams() -> MockServer {
 }
 
 /// The Prometheus logger's config with `prometheus_emit_stream_label` written as `emit`.
-fn stream_labelled(upstream: &MockServer, emit: &str) -> Config {
+fn stream_label_config(upstream: &MockServer, emit: &str) -> Config {
     configured(
         upstream,
         &format!("[prometheus]\n  prometheus_emit_stream_label: {emit}"),
@@ -826,7 +826,7 @@ fn sent(model: &str, stream: Option<bool>) -> Request<Body> {
         .unwrap()
 }
 
-async fn answered(app: &axum::Router, request: Request<Body>) -> u16 {
+async fn status_of(app: &axum::Router, request: Request<Body>) -> u16 {
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let _ = axum::body::to_bytes(response.into_body(), 1 << 20).await;
@@ -842,10 +842,10 @@ async fn a_served_call_is_counted_by_its_stream_when_the_config_asks_for_the_lab
     #[case] stream: Option<bool>,
     #[case] expected: &str,
 ) {
-    let upstream = answering_streams().await;
-    let app = app(&stream_labelled(&upstream, "true")).await;
+    let upstream = stream_upstream_server().await;
+    let app = app(&stream_label_config(&upstream, "true")).await;
 
-    assert_eq!(answered(&app, sent("claude", stream)).await, 200);
+    assert_eq!(status_of(&app, sent("claude", stream)).await, 200);
     let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
 
     let total = samples(&text, "litellm_proxy_total_requests_metric_total");
@@ -867,10 +867,10 @@ async fn a_served_call_is_counted_by_its_stream_when_the_config_asks_for_the_lab
 async fn a_served_call_is_not_counted_by_its_stream_unless_the_label_is_exactly_true(
     #[case] emit: &str,
 ) {
-    let upstream = answering_streams().await;
-    let app = app(&stream_labelled(&upstream, emit)).await;
+    let upstream = stream_upstream_server().await;
+    let app = app(&stream_label_config(&upstream, emit)).await;
 
-    assert_eq!(answered(&app, sent("claude", Some(true))).await, 200);
+    assert_eq!(status_of(&app, sent("claude", Some(true))).await, 200);
     let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
 
     let total = samples(&text, "litellm_proxy_total_requests_metric_total");
@@ -880,10 +880,10 @@ async fn a_served_call_is_not_counted_by_its_stream_unless_the_label_is_exactly_
 #[rstest]
 #[tokio::test]
 async fn a_served_call_is_not_counted_by_its_stream_when_the_config_leaves_the_label_out() {
-    let upstream = answering_streams().await;
+    let upstream = stream_upstream_server().await;
     let app = app(&config(&upstream)).await;
 
-    assert_eq!(answered(&app, sent("claude", Some(true))).await, 200);
+    assert_eq!(status_of(&app, sent("claude", Some(true))).await, 200);
     let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
 
     let total = samples(&text, "litellm_proxy_total_requests_metric_total");
@@ -900,9 +900,9 @@ async fn a_refused_call_is_counted_by_the_stream_it_sent_when_the_config_asks_fo
     #[case] expected: &str,
 ) {
     let upstream = MockServer::start().await;
-    let app = app(&stream_labelled(&upstream, "true")).await;
+    let app = app(&stream_label_config(&upstream, "true")).await;
 
-    assert_eq!(answered(&app, sent("no-such-model", stream)).await, 400);
+    assert_eq!(status_of(&app, sent("no-such-model", stream)).await, 400);
     let (_, _, body) = scrape(&app, scraped("/metrics/")).await;
     let text = String::from_utf8(body).unwrap();
 
