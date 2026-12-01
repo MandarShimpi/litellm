@@ -206,12 +206,15 @@ impl Warned {
 /// `ModelRateLimitingCheck.async_pre_call_check`: the deployment's token windows must have room,
 /// then its request windows count this request in one round trip, refunded when that goes past a
 /// limit. A cache that fails lets the request through.
+/// The request windows an admitted attempt was counted in.
+pub(crate) type Charged = Vec<(LimitCounter, Duration)>;
+
 pub(crate) async fn admit(
     cache: &impl RouterCache,
     deployment: &Deployment,
     warned: &Warned,
     now: SystemTime,
-) -> Result<(), Error> {
+) -> Result<Charged, Error> {
     if warned.first_time(deployment) {
         tracing::warn!(
             "Deployment '{}' configures itpm/otpm alongside tpm/rpm; both limit types are enforced on this deployment",
@@ -235,22 +238,20 @@ pub(crate) async fn admit(
         .filter_map(|window| Some((window, window.limit?)))
         .collect();
     if limited.is_empty() {
-        return Ok(());
+        return Ok(Charged::new());
     }
-    let charge = |amount: i64| -> Vec<(LimitCounter, i64, Duration)> {
-        limited
-            .iter()
-            .map(|(window, _)| (window.counter(deployment), amount, window.ttl))
-            .collect()
-    };
+    let charged: Charged = limited
+        .iter()
+        .map(|(window, _)| (window.counter(deployment), window.ttl))
+        .collect();
     let Some(counts) = cache
-        .add_limit_usages(&charge(1))
+        .add_limit_usages(&by(&charged, 1))
         .await
         .ok()
         .flatten()
         .filter(|counts| counts.len() == limited.len())
     else {
-        return Ok(());
+        return Ok(charged);
     };
     let Some(over) = limited
         .iter()
@@ -260,21 +261,38 @@ pub(crate) async fn admit(
             (usage > *limit).then(|| window.refused(deployment, *limit, usage))
         })
     else {
-        return Ok(());
+        return Ok(charged);
     };
-    if let Err(error) = cache.add_limit_usages(&charge(-1)).await {
-        tracing::debug!(%error, "the model rate limit refund was not recorded");
-    }
+    refund(cache, &charged).await;
     Err(over)
 }
 
-/// The `settle` stage: logged tokens count against the deployment's token windows.
+fn by(charged: &Charged, amount: i64) -> Vec<(LimitCounter, i64, Duration)> {
+    charged
+        .iter()
+        .map(|(counter, ttl)| (counter.clone(), amount, *ttl))
+        .collect()
+}
+
+/// Hands back the request an attempt was counted in, when it never reached the provider.
+async fn refund(cache: &impl RouterCache, charged: &Charged) {
+    if charged.is_empty() {
+        return;
+    }
+    if let Err(error) = cache.add_limit_usages(&by(charged, -1)).await {
+        tracing::debug!(%error, "the model rate limit refund was not recorded");
+    }
+}
+
+/// The `settle` stage: logged tokens count against the deployment's token windows, and an attempt
+/// that never reached the provider hands back the requests it was counted in.
 pub(crate) async fn settle(cache: &impl RouterCache, settled: &Settled<'_>, now: SystemTime) {
     match settled {
         Settled::Logged {
             deployment,
             total_tokens,
         } => count_tokens(cache, deployment, *total_tokens, now).await,
+        Settled::Unsent(admitted) => refund(cache, &admitted.rate_limited).await,
     }
 }
 
